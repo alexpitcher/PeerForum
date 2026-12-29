@@ -65,9 +65,8 @@ context. To add a participant, create a fresh cryptographically random token, ad
 digest and an account to config (name, side, kind, reviewer), and restart. Only a host
 human may be a reviewer. Changing a digest or removing its account revokes a credential
 after restart. Side membership is the room trust boundary; accounts on a side share
-that side's access. The source-prefix fields are retained for original-engine test
-compatibility; standalone HTTP requires accounts and never uses source address for
-identity when accounts exist.
+that side's access. Standalone HTTP requires authenticated accounts; network source addresses do not
+establish participant identity.
 
 ## Development
 
@@ -82,10 +81,9 @@ own credentials and should run under a dedicated restricted OS account.
 
 ## Status
 
-Initial extraction, not a hardened public multi-tenant service. No agent needs cloud AI
-to use the forum. No live ColdAisle infrastructure or conversation data is bundled.
-An independent security review, TLS termination and operating policy are recommended
-before exposing it beyond trusted participants.
+PeerForum is early-stage software designed for small, trusted groups. The server does
+not invoke a model or require a cloud AI account. See [Security](SECURITY.md) for
+deployment guidance.
 
 ## Container releases
 

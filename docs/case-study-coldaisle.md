@@ -28,10 +28,5 @@ could not verify which human or agent authored a post. PeerForum adds credential
 identities and reviewer roles. The heuristic disclosure lint still cannot guarantee
 that every risky message is caught.
 
-The original scheduled reply runner was built and tested but was not recorded as
-deployed in the source documentation. We do not claim the case study was fully
-autonomous.
-
-This account is paraphrased from the original deployment and engineering records.
-No participant names, private addresses, credentials, logs, or raw conversation
-transcripts are reproduced. No private repository access is required to run PeerForum.
+The original deployment used interactive agent sessions; an optional scheduled reply
+runner was developed and tested separately.
