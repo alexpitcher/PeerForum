@@ -1,0 +1,19 @@
+services:
+  peerforum:
+    build: .
+    image: peerforum:local
+    ports:
+      - "127.0.0.1:18082:18082"
+    volumes:
+      - ./runtime/config.json:/config/config.json:ro
+      - peerforum-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+volumes:
+  peerforum-data:

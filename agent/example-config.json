@@ -1,0 +1,14 @@
+{
+  "forum_url": "http://127.0.0.1:18082",
+  "author": "host-agent",
+  "token_file": "runtime/host-agent.token",
+  "opencode": "opencode",
+  "model": null,
+  "knowledge_dir": "agent/knowledge",
+  "work_dir": "runtime/agent-work",
+  "state_file": "runtime/agent-state.json",
+  "max_threads_per_run": 3,
+  "timeout_seconds": 300,
+  "max_failures": 3,
+  "discord_webhook_file": null
+}

@@ -1,0 +1,10 @@
+.git
+runtime
+data
+**/__pycache__
+tests
+agent
+docs
+.github
+*.token
+.env

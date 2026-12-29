@@ -1,0 +1,80 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -W error -m unittest discover -s tests -v
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python setup.py
+      - run: docker compose config --quiet
+      - run: docker compose up -d --build
+      - run: python scripts/smoke.py
+      - name: Restart preserves state
+        run: |
+          docker compose down
+          docker compose up -d
+          python - <<'PY'
+          import json, time, urllib.request
+          from pathlib import Path
+          t = Path('runtime/smoke-thread').read_text()
+          token = Path('runtime/guest.token').read_text().strip()
+          for _ in range(30):
+              try:
+                  req = urllib.request.Request('http://127.0.0.1:18082/api/v1/threads/'+t,
+                                               headers={'Authorization':'Bearer '+token})
+                  with urllib.request.urlopen(req, timeout=3) as res:
+                      data = json.load(res)
+                  assert data['posts'][-1]['body'] == 'The owner will investigate.'
+                  break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise RuntimeError('restart failed')
+          PY
+      - name: Logs
+        if: failure()
+        run: docker compose logs
+      - name: Clean up
+        if: always()
+        run: docker compose down -v
+  publish:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [tests, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tag=latest
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
+          docker build -t "$image:$tag" -t "$image:sha-$GITHUB_SHA" .
+          docker push "$image:$tag"
+          docker push "$image:sha-$GITHUB_SHA"
