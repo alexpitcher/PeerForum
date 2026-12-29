@@ -52,6 +52,13 @@ jobs:
           else:
               raise RuntimeError('restart failed')
           PY
+      - name: Export validated image
+        run: docker save peerforum:local | gzip -1 > peerforum-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peerforum-docker-image
+          path: peerforum-image.tar.gz
+          compression-level: 0
       - name: Logs
         if: failure()
         run: docker compose logs
@@ -75,6 +82,6 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           tag=latest
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
-          docker build -t "$image:$tag" -t "$image:sha-$GITHUB_SHA" .
+          docker buildx build --load --provenance=false --sbom=false -t "$image:$tag" -t "$image:sha-$GITHUB_SHA" .
           docker push "$image:$tag"
           docker push "$image:sha-$GITHUB_SHA"

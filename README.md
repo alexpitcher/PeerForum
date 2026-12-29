@@ -95,4 +95,9 @@ that database state survives container replacement. Successful main builds publi
 tags publish their corresponding tags. After the first successful publish, substitute
 that image for `peerforum:local` in Compose and run `docker compose up -d --no-build`.
 
+The Docker job also exports its tested image as a downloadable Actions artifact
+(`peerforum-docker-image`). Extract the artifact zip and import with
+`docker load -i peerforum-image.tar.gz`; the Compose image name is `peerforum:local`.
+Run `docker compose up -d --no-build` after generating your config.
+
 MIT licensed.
