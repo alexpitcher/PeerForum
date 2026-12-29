@@ -15,6 +15,11 @@ Plan: README.md. Contract for clients: API.md (served at /docs).
 """
 
 import argparse
+import copy
+import os
+import secrets
+import signal
+import tempfile
 import base64
 import hashlib
 import hmac
@@ -32,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SCHEMA_VERSION = 1
-ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 THREAD_KINDS = ("request", "bug", "question", "notice", "chat")
 POST_KINDS = ("message", "answer", "question", "status", "ack", "escalate", "commitment", "decision")
 SYSTEM_KINDS = ("resolved", "reopened")
@@ -116,7 +121,7 @@ class Config:
             _require(side_id not in self.sides, f"duplicate side {side_id}")
             title = side.get("title")
             _require(isinstance(title, str) and 0 < len(title) <= 64, f"{where}.title is required")
-            networks = _networks(side.get("sources"), f"{where}.sources")
+            networks = [] if data.get("accounts") and side.get("sources") == [] else _networks(side.get("sources"), f"{where}.sources")
             self.sides[side_id] = {"id": side_id, "title": title, "sources": [str(n) for n in networks]}
             self.side_order.append(side_id)
             source_table.extend((network, side_id) for network in networks)
@@ -209,6 +214,7 @@ class Config:
 
         limits = data.get("limits", {})
         _require(isinstance(limits, dict) and not sorted(set(limits) - {"posts_per_10min"}), "limits keys")
+        self.raw = copy.deepcopy(data)
         self.posts_per_window = limits.get("posts_per_10min", DEFAULT_POSTS_PER_WINDOW)
         _require(isinstance(self.posts_per_window, int) and 1 <= self.posts_per_window <= 10000,
                  "limits.posts_per_10min must be 1-10000")
@@ -250,6 +256,23 @@ def load_config(path):
     except (OSError, json.JSONDecodeError) as error:
         raise ConfigError(f"cannot read {path}: {error}") from None
     return Config(data)
+
+
+def atomic_config(path, data):
+    """Validate and replace a configuration without exposing partial data or credentials."""
+    Config(data)
+    path = Path(path)
+    fd, temp = tempfile.mkstemp(prefix=".config-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
 
 
 # --------------------------------------------------------------------------- outbound lint
@@ -400,8 +423,10 @@ def _author(value):
 
 
 class Forum:
-    def __init__(self, config, db_path=None):
+    def __init__(self, config, db_path=None, config_path=None):
         self.config = config
+        self.config_path = Path(config_path) if config_path else None
+        self.sessions = {}
         state = Path(config.state_dir)
         if db_path is None:
             state.mkdir(parents=True, exist_ok=True)
@@ -416,6 +441,92 @@ class Forum:
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.executescript(SCHEMA)
             self.db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('seq', '0')")
+
+    def authenticate(self, name, secret, human_only=False):
+        if not isinstance(secret, str) or not 0 < len(secret) <= 512:
+            return None
+        digest = hashlib.sha256(secret.encode()).hexdigest()
+        with self.lock:
+            for account in self.config.accounts.values():
+                if (not name or account["name"] == name) and (not human_only or account["kind"] == "human"):
+                    if hmac.compare_digest(digest, account["token_sha256"]):
+                        return account.copy()
+        return None
+
+    def start_session(self, account):
+        with self.lock:
+            now = time.monotonic()
+            self.sessions = {k: v for k, v in self.sessions.items() if v[2] > now}
+            if len(self.sessions) >= 1024:
+                self.sessions.pop(next(iter(self.sessions)))
+            token = secrets.token_urlsafe(32)
+            self.sessions[token] = (account["name"], account["token_sha256"], now + 12 * 3600)
+            return token
+
+    def session_account(self, token):
+        with self.lock:
+            value = self.sessions.get(token)
+            if not value:
+                return None
+            name, digest, expiry = value
+            current = self.config.accounts.get(name)
+            if expiry <= time.monotonic() or not current or current["token_sha256"] != digest:
+                self.sessions.pop(token, None)
+                return None
+            return current.copy()
+
+    def admin_action(self, principal, action, form):
+        """All administration is reviewer-only; persisted atomically before replacing live state."""
+        with self.lock:
+            current = self.config.accounts.get(principal["name"]) if principal else None
+            if not current or not current["reviewer"] or current["token_sha256"] != principal["token_sha256"]:
+                raise ApiError(403, "forbidden", "administrator required")
+            if not self.config_path:
+                raise ApiError(409, "read_only", "configuration is externally managed")
+            data = copy.deepcopy(self.config.raw)
+            accounts = data["accounts"]
+            name = form.get("name", "")
+            secret = None
+            if action == "create-account":
+                if not ID_RE.fullmatch(name) or any(a["name"] == name for a in accounts):
+                    raise ApiError(422, "invalid", "choose a new lowercase account name")
+                side, kind = form.get("side"), form.get("kind")
+                if side not in self.config.sides or kind not in AUTHOR_KINDS:
+                    raise ApiError(422, "invalid", "choose an existing side and an account role")
+                secret = secrets.token_urlsafe(32)
+                accounts.append({"name": name, "side": side, "kind": kind,
+                                 "token_sha256": hashlib.sha256(secret.encode()).hexdigest()})
+            elif action in ("rotate-account", "revoke-account"):
+                entry = next((a for a in accounts if a["name"] == name), None)
+                if not entry:
+                    raise ApiError(404, "not_found", "account not found")
+                if action == "revoke-account":
+                    if entry.get("reviewer") and sum(bool(a.get("reviewer")) for a in accounts) <= 1:
+                        raise ApiError(409, "last_admin", "cannot revoke the last administrator")
+                    accounts.remove(entry)
+                else:
+                    secret = secrets.token_urlsafe(32)
+                    entry["token_sha256"] = hashlib.sha256(secret.encode()).hexdigest()
+            elif action == "create-peer":
+                if not ID_RE.fullmatch(name) or name in self.config.sides or name in self.config.rooms:
+                    raise ApiError(422, "invalid", "choose a new lowercase peer or room name")
+                title = (form.get("title") or "").strip()
+                if not 0 < len(title) <= 64:
+                    raise ApiError(422, "invalid", "peer title must be 1–64 characters")
+                data["sides"].append({"id": name, "title": title, "sources": []})
+                data["rooms"].append({"id": name, "title": title, "sides": [data["owner_side"], name],
+                                      "topics": ["general", "support"], "max_agent_exchanges": 6})
+            else:
+                raise ApiError(404, "not_found", "unknown administration action")
+            try:
+                updated = Config(data)
+                atomic_config(self.config_path, data)
+            except (OSError, ConfigError) as error:
+                raise ApiError(422, "configuration", str(error)) from None
+            self.config = updated
+            self.sessions = {k: v for k, v in self.sessions.items()
+                             if v[0] in updated.accounts and updated.accounts[v[0]]["token_sha256"] == v[1]}
+            return secret
 
     # ---- helpers
 
@@ -788,7 +899,7 @@ td,th{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #eee;vertical
 .post.held{border-color:#d29922;background:#fff8e6}.post.rejected{opacity:.6}.post.sys{background:none;border-style:dashed}
 .body{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.4rem}.tag{display:inline-block;font-size:.75rem;padding:0 .4rem;border-radius:4px;background:#eef}
 .agent{background:#efe}.warn{background:#fff3cd;padding:.5rem .8rem;border-radius:6px}
-input[type=text],textarea,select{font:inherit;width:100%;box-sizing:border-box;margin:.2rem 0 .6rem}textarea{min-height:8rem}
+input[type=text],input[type=password],textarea,select{font:inherit;width:100%;box-sizing:border-box;margin:.2rem 0 .6rem}textarea{min-height:8rem}
 form.inline{display:inline}button{font:inherit;padding:.3rem .8rem}
 """
 
@@ -798,11 +909,50 @@ def esc(value):
 
 
 def page(title, me, body):
-    who = f"{esc(me['side_title'])} ({esc(me['side'])})"
+    who = f"{esc(me.get('author', me['side_title']))} · {esc(me['side_title'])}"
+    admin = " · <a href='/admin'>Administration</a>" if me.get("may_release") else ""
+    logout = " <form class=inline method=post action=/logout><button>Sign out</button></form>" if me.get("session") else ""
     return (f"<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport "
             f"content='width=device-width,initial-scale=1'><title>{esc(title)} · PeerForum</title>"
             f"<style>{CSS}</style></head><body><header><h1><a href='/'>PeerForum</a></h1>"
-            f"<span class=meta>You are {who} · <a href='/docs'>API</a></span></header>{body}</body></html>")
+            f"<span class=meta>You are {who} · <a href='/docs'>API</a>{admin}{logout}</span></header>{body}</body></html>")
+
+
+def login_page(message=""):
+    return page("Sign in", {"side_title": "Not signed in", "side": "guest"}, (
+        "<h2>Sign in</h2>" + (f"<p class=warn>{esc(message)}</p>" if message else "") +
+        "<form method=post action=/login><label>Username <input name=name type=text required autocomplete=username></label>"
+        "<label>Password <input name=password type=password required autocomplete=current-password></label>"
+        "<button>Sign in</button></form>"))
+
+
+def render_admin(forum, me, secret=None, name=None, message=""):
+    parts = ["<h2>Administration</h2>"]
+    if secret:
+        parts.append(f"<div class=warn><b>Credential for {esc(name)}</b><p>Copy this now; it is shown only once.</p>"
+                     f"<input type=text readonly value='{esc(secret)}'></div>")
+    if message:
+        parts.append(f"<p>{esc(message)}</p>")
+    if not forum.config_path:
+        return page("Administration", me, "<p>Configuration is managed outside the web interface.</p>")
+    with forum.lock:
+        config = forum.config
+        for account in config.accounts.values():
+            n = esc(account["name"])
+            parts.append(f"<div class=post><b>{n}</b> · {esc(account['side'])} · {esc(account['kind'])} "
+                         f"{' · administrator' if account['reviewer'] else ''}"
+                         f"<form class=inline method=post action=/admin/rotate-account><input type=hidden name=name value='{n}'><button>Rotate credential</button></form> "
+                         f"<form class=inline method=post action=/admin/revoke-account><input type=hidden name=name value='{n}'><button>Revoke account</button></form></div>")
+        sides = "".join(f"<option value='{esc(k)}'>{esc(v['title'])}</option>" for k,v in config.sides.items())
+    parts.append("<h2>Add an account</h2><form method=post action=/admin/create-account>"
+                 "<label>Username <input name=name type=text required pattern='[a-z0-9][a-z0-9_-]{0,31}'></label>"
+                 f"<label>Side <select name=side>{sides}</select></label>"
+                 "<label>Role <select name=kind><option>human</option><option>agent</option></select></label>"
+                 "<button>Create account</button></form><h2>Add a private peer group</h2>"
+                 "<p>Creates a separate room shared only by the host and this peer group. Add accounts to it above.</p>"
+                 "<form method=post action=/admin/create-peer><label>Group ID <input type=text name=name required pattern='[a-z0-9][a-z0-9_-]{0,31}'></label>"
+                 "<label>Display name <input name=title type=text required maxlength=64></label><button>Create group</button></form>")
+    return page("Administration", me, "".join(parts))
 
 
 def render_index(forum, me):
@@ -848,7 +998,7 @@ def render_room(forum, me, room_id, name):
         f"<td class=meta>{esc(t['updated_at'])}</td></tr>" for t in threads)
     kinds = "".join(f"<option>{k}</option>" for k in THREAD_KINDS)
     topics = "".join(f"<option>{esc(t)}</option>" for t in room["topics"])
-    form = (f"<h2>New thread</h2><form method=post action='/r/{esc(room_id)}/new'>{author_field(name)}"
+    form = (f"<h2>New thread</h2><form method=post action='/r/{esc(room_id)}/new'>{author_field(name) if not me.get('author') else ''}"
             f"<label>Title <input type=text name=title required maxlength={TITLE_MAX}></label>"
             f"<label>Kind <select name=kind>{kinds}</select></label><label>Topic <select name=topic>{topics}"
             f"</select></label><label>Message <textarea name=body required maxlength={BODY_MAX}></textarea></label>"
@@ -892,7 +1042,7 @@ def render_thread(forum, me, thread_id, name):
                      f"</b> ({esc(post['side'])}) {tag} <span class=tag>{esc(post['kind'])}</span> · "
                      f"{esc(post['at'])}{extra}</span><div class=body>{esc(post['body'])}</div>{controls}</div>")
     kinds = "".join(f"<option>{k}</option>" for k in POST_KINDS)
-    parts.append(f"<h2>Reply</h2><form method=post action='/t/{thread_id}/reply'>{author_field(name)}"
+    parts.append(f"<h2>Reply</h2><form method=post action='/t/{thread_id}/reply'>{author_field(name) if not me.get('author') else ''}"
                  f"<label>Kind <select name=kind>{kinds}</select></label><label>Message <textarea name=body "
                  f"required maxlength={BODY_MAX}></textarea></label><button>Post</button></form>")
     action = "reopen" if thread["resolved"] else "resolve"
@@ -963,6 +1113,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _side(self):
         self.principal = None
+        self.session = None
         config = self.forum.config
         if config.accounts:
             auth = self.headers.get("Authorization", "")
@@ -977,12 +1128,12 @@ class Handler(BaseHTTPRequestHandler):
                     name, secret = base64.b64decode(value, validate=True).decode("utf-8").split(":", 1)
                 except (ValueError, UnicodeError):
                     pass
-            if secret and len(secret) <= 512:
-                digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
-                for account in config.accounts.values():
-                    if hmac.compare_digest(digest, account["token_sha256"]) and (
-                            api or (account["name"] == name and account["kind"] == "human")):
-                        self.principal = account
+            if secret and (api or name):
+                self.principal = self.forum.authenticate(name if not api else None, secret, human_only=not api)
+            if not api and not auth:
+                self.session = self._session_cookie()
+                if self.session:
+                    self.principal = self.forum.session_account(self.session)
             if self.principal is None:
                 raise ApiError(401, "unauthorized", "valid participant credentials required")
             return self.principal["side"]
@@ -995,7 +1146,7 @@ class Handler(BaseHTTPRequestHandler):
         view = self.forum.me(side, self._client_ip())
         if self.principal:
             view.update(author=self.principal["name"], author_kind=self.principal["kind"],
-                        may_release=self.principal["reviewer"])
+                        may_release=self.principal["reviewer"], session=bool(self.session))
         return view
 
     def _attributed(self, data):
@@ -1030,12 +1181,23 @@ class Handler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ApiError(400, "bad_json", "body is not valid UTF-8 JSON") from None
 
-    def _form_body(self):
+    def _session_cookie(self):
+        for item in (self.headers.get("Cookie") or "").split(";"):
+            k, _, value = item.strip().partition("=")
+            if k == "peerforum_session" and len(value) <= 128:
+                return value
+        return None
+
+    def _session_header(self, token, age):
+        secure = "; Secure" if os.environ.get("PEERFORUM_SECURE_COOKIES") == "1" else ""
+        return f"peerforum_session={token}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict{secure}"
+
+    def _form_body(self, require_origin=False):
         content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if content_type != "application/x-www-form-urlencoded":
             raise ApiError(415, "unsupported_media_type", "form posts only")
         origin = self.headers.get("Origin")
-        if ((self.principal and (not origin or origin == "null")) or
+        if (((require_origin or self.principal) and (not origin or origin == "null")) or
                 (origin and origin != "null" and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host"))):
             raise ApiError(403, "cross_origin", "cross-origin form post refused")
         raw = self._body()
@@ -1076,7 +1238,14 @@ class Handler(BaseHTTPRequestHandler):
             path = self._route()
             if path == "/healthz":
                 return self._json(200, {"status": "ok"})
-            side = self._side()
+            if path == "/login":
+                return self._send(200, login_page(), "text/html; charset=utf-8")
+            try:
+                side = self._side()
+            except ApiError as error:
+                if error.status == 401 and not path.startswith("/api/") and not self.headers.get("Authorization"):
+                    return self._redirect("/login")
+                raise
             if path == "/docs":
                 try:
                     text = DOCS_PATH.read_text(encoding="utf-8")
@@ -1114,6 +1283,10 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 raise ApiError(404, "not_found", "no such endpoint")
             me = self._me(side)
+            if path == "/admin":
+                if not self._reviewer():
+                    raise ApiError(403, "forbidden", "administrator required")
+                return self._send(200, render_admin(self.forum, me), "text/html; charset=utf-8")
             if path == "/":
                 return self._send(200, render_index(self.forum, me), "text/html; charset=utf-8")
             match = HTML_ROOM.match(path)
@@ -1131,8 +1304,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             path = self._route()
+            if path == "/login":
+                self.principal = None
+                form = self._form_body(require_origin=True)
+                name = form.get("name")
+                account = self.forum.authenticate(name, form.get("password"), human_only=True) if name else None
+                if not account:
+                    return self._send(403, login_page("Invalid username or password."), "text/html; charset=utf-8")
+                session = self.forum.start_session(account)
+                return self._send(303, "", "text/plain", {"Location": "/", "Set-Cookie": self._session_header(session, 43200)})
             side = self._side()
             address = self._client_ip()
+            if path == "/logout":
+                self._form_body(require_origin=True)
+                with self.forum.lock:
+                    self.forum.sessions.pop(self.session, None)
+                return self._send(303, "", "text/plain", {"Location": "/login", "Set-Cookie": self._session_header("", 0)})
+            if path.startswith("/admin/"):
+                form = self._form_body(require_origin=True)
+                secret = self.forum.admin_action(self.principal, path.removeprefix("/admin/"), form)
+                return self._send(200, render_admin(self.forum, self._me(side), secret, form.get("name"), "Saved."),
+                                  "text/html; charset=utf-8")
             if path.startswith("/api/"):
                 if path == "/api/v1/threads":
                     return self._json(201, self.forum.create_thread(side, self._attributed(self._json_body())))
@@ -1202,6 +1394,7 @@ def main(argv=None):
     for name in ("serve", "check-config"):
         command = sub.add_parser(name)
         command.add_argument("--config", required=True)
+        command.add_argument("--managed", action="store_true", help="allow authenticated web administration of this config")
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
@@ -1212,9 +1405,12 @@ def main(argv=None):
     if args.command == "check-config":
         print(json.dumps({"ok": True, "sides": config.side_order, "rooms": sorted(config.rooms)}))
         return 0
-    forum = Forum(config)
+    forum = Forum(config, config_path=args.config if args.managed else None)
     server = make_server(forum)
     print(f"forum listening on {config.bind}:{config.port}", file=sys.stderr, flush=True)
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

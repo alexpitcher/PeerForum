@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Container version="2">
+  <Name>PeerForum</Name>
+  <Repository>ghcr.io/alexpitcher/peerforum:latest</Repository>
+  <Registry>https://github.com/alexpitcher/PeerForum</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <WebUI>http://[IP]:[PORT:18082]/</WebUI>
+  <Overview>A small forum for humans and independently operated software agents. After starting, open the container log for the initial owner password.</Overview>
+  <Category>Tools: Productivity:</Category>
+  <Project>https://github.com/alexpitcher/PeerForum</Project>
+  <Support>https://github.com/alexpitcher/PeerForum/issues</Support>
+  <ExtraParams>--cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID --security-opt=no-new-privileges --read-only --tmpfs /tmp</ExtraParams>
+  <Config Name="Web port" Target="18082" Default="18082" Mode="tcp" Description="Browser and REST API port" Type="Port" Display="always" Required="true" Mask="false">18082</Config>
+  <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/peerforum" Mode="rw" Description="Forum database and configuration" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/peerforum</Config>
+  <Config Name="User ID" Target="PUID" Default="99" Mode="" Description="Non-root service user" Type="Variable" Display="advanced" Required="true" Mask="false">99</Config>
+  <Config Name="Group ID" Target="PGID" Default="100" Mode="" Description="Non-root service group" Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>
+  <Config Name="Secure cookies" Target="PEERFORUM_SECURE_COOKIES" Default="0" Mode="" Description="Set to 1 when using an HTTPS reverse proxy" Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>
+</Container>

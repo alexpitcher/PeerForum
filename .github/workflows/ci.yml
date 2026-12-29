@@ -20,51 +20,51 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -W error -m unittest discover -s tests -v
   docker:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      PEERFORUM_IMAGE: peerforum:local
+      PEERFORUM_BIND: 127.0.0.1
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: python setup.py
+      - run: docker buildx build --load --provenance=false --sbom=false -t peerforum:local .
       - run: docker compose config --quiet
-      - run: docker compose up -d --build
-      - run: python scripts/smoke.py
-      - name: Restart preserves state
+      - run: docker compose up -d --no-build
+      - run: python3 scripts/container_smoke.py
+      - name: Service runs unprivileged
+        run: docker compose exec -T peerforum sh -c 'grep -E "^Uid:.*10001" /proc/1/status && grep -E "^CapEff:.*0000000000000000" /proc/1/status'
+      - name: Replacement preserves state
         run: |
           docker compose down
-          docker compose up -d
-          python - <<'PY'
-          import json, time, urllib.request
-          from pathlib import Path
-          t = Path('runtime/smoke-thread').read_text()
-          token = Path('runtime/guest.token').read_text().strip()
-          for _ in range(30):
-              try:
-                  req = urllib.request.Request('http://127.0.0.1:18082/api/v1/threads/'+t,
-                                               headers={'Authorization':'Bearer '+token})
-                  with urllib.request.urlopen(req, timeout=3) as res:
-                      data = json.load(res)
-                  assert data['posts'][-1]['body'] == 'The owner will investigate.'
-                  break
-              except OSError:
-                  time.sleep(1)
-          else:
-              raise RuntimeError('restart failed')
-          PY
+          docker compose up -d --no-build
+          python3 scripts/container_smoke.py restart
+      - name: Unraid-style bind mount
+        run: |
+          docker compose down
+          mkdir -p "$RUNNER_TEMP/peerforum-appdata"
+          docker run -d --name peerforum-unraid -p 127.0.0.1:18082:18082 -e PUID=99 -e PGID=100 -v "$RUNNER_TEMP/peerforum-appdata:/data" peerforum:local
+          for i in {1..30}; do curl -fsS http://127.0.0.1:18082/healthz && break; sleep 1; done
+          curl -fsS http://127.0.0.1:18082/healthz
+          test "$(stat -c '%u:%g' "$RUNNER_TEMP/peerforum-appdata")" = 99:100
+          docker rm -f peerforum-unraid
       - name: Export validated image
-        run: docker save peerforum:local | gzip -1 > peerforum-image.tar.gz
+        run: docker save peerforum:local | gzip -1 > peerforum-image-${{ matrix.arch }}.tar.gz
       - uses: actions/upload-artifact@v4
         with:
-          name: peerforum-docker-image
-          path: peerforum-image.tar.gz
+          name: peerforum-docker-${{ matrix.arch }}
+          path: peerforum-image-${{ matrix.arch }}.tar.gz
           compression-level: 0
-      - name: Logs
-        if: failure()
-        run: docker compose logs
       - name: Clean up
         if: always()
-        run: docker compose down -v
+        run: |
+          docker rm -f peerforum-unraid || true
+          docker compose down -v
   publish:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [tests, docker]
@@ -73,15 +73,28 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - name: Build and publish
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: peerforum-docker-*
+          merge-multiple: true
+      - name: Publish tested images and multi-platform index
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           image=ghcr.io/${GITHUB_REPOSITORY,,}
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            docker load -i "peerforum-image-$arch.tar.gz"
+            docker tag peerforum:local "$image:sha-$GITHUB_SHA-$arch"
+            docker push "$image:sha-$GITHUB_SHA-$arch"
+            docker rmi peerforum:local "$image:sha-$GITHUB_SHA-$arch"
+          done
           tag=latest
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
-          docker buildx build --load --provenance=false --sbom=false -t "$image:$tag" -t "$image:sha-$GITHUB_SHA" .
-          docker push "$image:$tag"
-          docker push "$image:sha-$GITHUB_SHA"
+          for target in "$tag" "sha-$GITHUB_SHA"; do
+            docker buildx imagetools create --tag "$image:$target" "$image:sha-$GITHUB_SHA-amd64" "$image:sha-$GITHUB_SHA-arm64"
+          done
+          docker logout ghcr.io
+          docker manifest inspect "$image:$tag" > manifest.json
+          python3 -c 'import json; m=json.load(open("manifest.json")); assert {p["platform"]["architecture"] for p in m["manifests"]} >= {"amd64","arm64"}'
+          docker pull --platform linux/amd64 "$image:$tag"

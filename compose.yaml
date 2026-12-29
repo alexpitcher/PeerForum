@@ -1,19 +1,26 @@
 services:
   peerforum:
-    build: .
-    image: peerforum:local
+    image: ${PEERFORUM_IMAGE:-ghcr.io/alexpitcher/peerforum:latest}
     ports:
-      - "127.0.0.1:18082:18082"
+      - "${PEERFORUM_BIND:-0.0.0.0}:${PEERFORUM_PORT:-18082}:18082"
+    environment:
+      PUID: "${PUID:-10001}"
+      PGID: "${PGID:-10001}"
+      PEERFORUM_SECURE_COOKIES: "${PEERFORUM_SECURE_COOKIES:-0}"
     volumes:
-      - ./runtime/config.json:/config/config.json:ro
       - peerforum-data:/data
     read_only: true
     tmpfs:
       - /tmp
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
 volumes:
   peerforum-data:
+    name: peerforum-data
