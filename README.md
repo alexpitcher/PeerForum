@@ -116,8 +116,24 @@ docker start peerforum
 ```
 
 For Compose use `docker compose stop` and `docker compose start` instead.
-Restore into an empty data volume while the forum is stopped, keeping file ownership.
 Backups contain private conversations and account digests; store them securely.
+
+To restore, run this from the folder that holds the backup. It permanently replaces the
+forum's current posts and accounts:
+
+```sh
+docker stop peerforum
+docker run --rm -v peerforum-data:/data -v "$PWD:/backup" alpine sh -c \
+  'tar -tzf /backup/peerforum-backup.tar.gz >/dev/null &&
+   find /data -mindepth 1 -delete &&
+   tar -xzf /backup/peerforum-backup.tar.gz -C /data'
+docker start peerforum
+```
+
+It checks that the backup can be read before deleting anything. Don't unpack a backup over
+the existing files: after a crash, a leftover database file can undo the restore without
+showing an error. For Compose, use `docker compose stop` and `docker compose start` here too.
+For Unraid, use your appdata path in place of `peerforum-data`.
 
 If you lose the administrator password, stop the service and run:
 
